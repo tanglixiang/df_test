@@ -1,6 +1,14 @@
 "use strict";
 
-const API_URL = "https://api.zhihuifangdong.net/core/device/deviceIndexMoreMixedTwo";
+const REALTIME_URL = document.querySelector('meta[name="meter-realtime-url"]')?.content.trim();
+const REALTIME_REFRESH_INTERVAL = 30000;
+const SNAPSHOT_RETRY_INTERVAL = 60000;
+const READING_SOURCES = {
+    api: "实时查询",
+    "last-live": "上次实时查询",
+    snapshot: "定时采集",
+    history: "历史记录",
+};
 
 const state = {
     data: null,
@@ -16,6 +24,7 @@ const state = {
     realtimeController: null,
     realtimeRequestId: 0,
     realtimeTimer: null,
+    lastSnapshotRequestAt: null,
 };
 
 const elements = {
@@ -293,6 +302,8 @@ function selectDevice(index) {
     state.showAllHistory = false;
     elements.toggleHistory.setAttribute("aria-expanded", "false");
     elements.toggleHistory.textContent = "显示更多";
+    showNotice("");
+    setStatus("正在查询实时数据", "loading");
     renderDeviceTabs();
     renderDashboard();
     refreshRealtime();
@@ -317,7 +328,10 @@ function renderMetrics(records, device) {
 
     const reportTime = realtime.reportedAt || latest?.syncAt;
     setText("metric-residual-meta", reportTime ? `更新于 ${formatDateTime(reportTime, true)}` : "暂无上报记录");
-    setText("metric-power-meta", numericValue(realtime.power) !== null ? "来自设备实时上报" : "实时参数暂不可用");
+    setText(
+        "metric-power-meta",
+        numericValue(realtime.power) === null ? "暂无功率读数" : READING_SOURCES[realtime.source] || "历史记录",
+    );
 
     if (todayUsage !== null && yesterdayUsage !== null) {
         const delta = todayUsage - yesterdayUsage;
@@ -375,7 +389,7 @@ function renderLive(device, records) {
     setText("live-power", formatNumber(realtime.power, 2));
     setText("live-used", formatNumber(realtime.used ?? latest?.used, 2));
     setText("live-reported-at", `最近上报: ${formatDateTime(realtime.reportedAt || latest?.syncAt)}`);
-    sourceBadge.textContent = sourceIsLive ? "实时接口" : "历史缓存";
+    sourceBadge.textContent = READING_SOURCES[realtime.source] || (latest ? "历史记录" : "暂无读数");
     sourceBadge.classList.toggle("is-live", sourceIsLive);
 }
 
@@ -661,62 +675,131 @@ function renderDashboard() {
 }
 
 async function refreshRealtime() {
-    const device = currentDevice();
-    if (!device?.sn) return;
+    const sn = currentDevice()?.sn;
+    if (!sn || !REALTIME_URL) return;
 
     state.realtimeController?.abort();
     const controller = new AbortController();
     const requestId = ++state.realtimeRequestId;
     state.realtimeController = controller;
     const timeout = window.setTimeout(() => controller.abort(), 8000);
+    let reading;
+    let failure = "浏览器未能读取实时服务响应";
 
     try {
-        const url = `${API_URL}?keywords=${encodeURIComponent(device.sn)}&type=METER`;
+        const url = new URL(REALTIME_URL, window.location.href);
+        url.searchParams.set("device", String(state.deviceIndex + 1));
         const response = await fetch(url, { signal: controller.signal, cache: "no-store" });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const payload = await response.json();
-        const item = payload?.data?.pmeterDetailFormList?.[0];
-        if (!payload?.success || !item) throw new Error("接口未返回设备数据");
-        if (requestId !== state.realtimeRequestId || currentDevice()?.sn !== device.sn) return;
+        if (!response.ok) {
+            failure = `实时接口返回 HTTP ${response.status}`;
+            throw new Error(failure);
+        }
+        failure = "实时接口响应无法解析为 JSON";
+        const item = await response.json();
+        if (!parseDate(item?.reportedAt) || numericValue(item.residual) === null || numericValue(item.used) === null) {
+            failure = "实时接口未返回有效的电表数据";
+            throw new Error(failure);
+        }
 
-        device.realtime = {
-            residual: numericValue(item.residualElectricity),
-            used: numericValue(item.electricEnergy),
+        reading = {
+            residual: numericValue(item.residual),
+            used: numericValue(item.used),
             voltage: numericValue(item.voltage),
-            current: numericValue(item.electricity),
-            power: numericValue(item.capacity),
-            reportedAt: item.gmtResidualElectricity,
+            current: numericValue(item.current),
+            power: numericValue(item.power),
+            reportedAt: item.reportedAt,
             source: "api",
         };
-        showNotice("");
-        setStatus("实时数据已连接", "ready");
-        renderDeviceTabs();
-        renderDashboard();
-    } catch (error) {
-        if (requestId !== state.realtimeRequestId || currentDevice()?.sn !== device.sn) return;
-        showNotice("实时接口暂不可用，当前页面已自动使用最近一次历史记录。");
-        setStatus("正在显示历史缓存", "warning");
-        device.realtime = { ...device.realtime, source: "history" };
-        renderLive(device, sortedRecords(device));
+    } catch {
+        const device = currentDevice();
+        if (requestId !== state.realtimeRequestId || device?.sn !== sn) return;
+        const reason = controller.signal.aborted ? "实时查询超时" : failure;
+        showNotice(`${reason}。当前显示最近可用的读数，可查看设备的最近上报时间。`);
+        setStatus("实时查询暂不可用", "warning");
+        if (device.realtime?.source === "api") {
+            device.realtime = { ...device.realtime, source: "last-live" };
+            const records = sortedRecords(device);
+            renderMetrics(records, device);
+            renderLive(device, records);
+        }
+        return;
     } finally {
         window.clearTimeout(timeout);
+    }
+
+    const device = currentDevice();
+    if (requestId !== state.realtimeRequestId || device?.sn !== sn) return;
+    const displayedAt = parseDate(device.realtime?.reportedAt || device.records?.at(-1)?.syncAt);
+    if (!displayedAt || parseDate(reading.reportedAt) >= displayedAt) {
+        device.realtime = reading;
+    }
+    showNotice("");
+    setStatus("实时查询已连接", "ready");
+    renderDeviceTabs();
+    renderDashboard();
+}
+
+async function fetchDashboardSnapshot() {
+    state.lastSnapshotRequestAt = Date.now();
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 8000);
+    try {
+        const response = await fetch(`dashboard-data.json?t=${Date.now()}`, { signal: controller.signal, cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        if (!Array.isArray(data.devices) || !data.devices.length) throw new Error("数据文件中没有设备");
+        return data;
+    } finally {
+        window.clearTimeout(timeout);
+    }
+}
+
+function applyDashboardSnapshot(data) {
+    const previousTime = parseDate(state.data?.generatedAt);
+    const snapshotTime = parseDate(data.generatedAt);
+    if (previousTime && (!snapshotTime || snapshotTime <= previousTime)) return;
+
+    const selectedDevice = currentDevice();
+    const previousDevices = new Map((state.data?.devices || []).map((device) => [device.sn, device]));
+    for (const device of data.devices) {
+        if (device.realtime?.source === "api") device.realtime.source = "snapshot";
+        const previousReading = previousDevices.get(device.sn)?.realtime;
+        const previousReport = parseDate(previousReading?.reportedAt);
+        const snapshotReport = parseDate(device.realtime?.reportedAt || device.records?.at(-1)?.syncAt);
+        if ((previousReading?.source === "api" || previousReading?.source === "last-live")
+            && previousReport && (!snapshotReport || previousReport >= snapshotReport)) {
+            device.realtime = previousReading;
+        }
+    }
+
+    const selectedIndex = data.devices.findIndex((device) => device.sn === selectedDevice?.sn);
+    state.data = data;
+    state.deviceIndex = Math.max(0, selectedIndex);
+    elements.generatedAt.textContent = `数据更新时间: ${formatDateTime(data.generatedAt)}`;
+    renderDeviceTabs();
+    renderDashboard();
+}
+
+async function refreshDashboardSnapshot() {
+    if (state.lastSnapshotRequestAt !== null
+        && Date.now() - state.lastSnapshotRequestAt < SNAPSHOT_RETRY_INTERVAL) return;
+    try {
+        applyDashboardSnapshot(await fetchDashboardSnapshot());
+    } catch {
+        // 保留已显示的数据，下一轮实时查询失败后可再次尝试。
     }
 }
 
 async function loadDashboardData() {
     setStatus("正在读取数据", "loading");
     try {
-        const response = await fetch(`dashboard-data.json?t=${Date.now()}`, { cache: "no-store" });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json();
-        if (!Array.isArray(data.devices) || !data.devices.length) throw new Error("数据文件中没有设备");
-        state.data = data;
-        elements.generatedAt.textContent = `数据更新时间: ${formatDateTime(data.generatedAt)}`;
-        renderDeviceTabs();
-        renderDashboard();
-        setStatus("历史数据已载入", "ready");
+        applyDashboardSnapshot(await fetchDashboardSnapshot());
+        setStatus(REALTIME_URL ? "正在查询实时数据" : "定时采集数据已载入", REALTIME_URL ? "loading" : "ready");
         refreshRealtime();
-        state.realtimeTimer = window.setInterval(refreshRealtime, 30000);
+        state.realtimeTimer = window.setInterval(() => {
+            refreshDashboardSnapshot();
+            refreshRealtime();
+        }, REALTIME_REFRESH_INTERVAL);
     } catch (error) {
         setStatus("数据读取失败", "error");
         showNotice("无法读取仪表盘数据，请确认 dashboard-data.json 已生成并与页面放在同一目录。");
